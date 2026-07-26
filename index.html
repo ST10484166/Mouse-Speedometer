@@ -1,0 +1,208 @@
+<!Doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mouse Speedometer</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+    <h2>Mouse Speedometer</h2>
+
+    <div class="controls">
+        <label for="Unit">Unit:</label>
+        <select id="Unit">
+            <option value="m/s">m/s</option>
+            <option value="cm/s">cm/s</option>
+            <option value="km/s">km/s</option>
+            <option value="km/h">km/h</option>
+            <option value="mph">mph</option>
+        </select>
+    
+
+        <label for="calib" style="margin-left: 12px;">Screen width (cm):</label>
+        <input type="number" id="calib" value="34" step="0.5" style="width: 80px;"/>
+        <button id="autoCalibBtn" type="button" style="margin-left: 12px;">Auto Calibrate</button>
+    </div>
+
+    <svg id="gauge" viewBox="0 0 300 180">
+
+        <!-- background track arc -->
+        <path d="M 20 160 A 130 130 0 0 1 280 160" fill="none" stroke="#e0e0e0" stroke-width="14"/>
+        <!-- foreground colored arc, animated via stroke-dashoffset -->
+        <path id="arc" d="M 20 160 A 130 130 0 0 1 280 160" fill="none" stroke="#185FA5" stroke-width="14"
+        stroke-dasharray="408" stroke-dashoffset="408"/>
+        <!-- needle -->
+        <line id="needle" x1="150" y1="160" x2="150" y2="45" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="150" cy="160" r="7" fill="#1a1a1a"/>
+        <!-- readout -->
+        <text id="val" x="150" y="130" text-anchor="middle" font-size="26" font-weight="600" fill="#1a1a1a">0.00</text>
+        <text id="unitlabel" x="150" y="150" text-anchor="middle" font-size="12" fill="#555">m/s</text>
+    </svg>
+
+    <div id="track">Move the mouse in here</div>
+
+    <a id="verse-link" href="https://www.biblegateway.com/passage/?search=Hebrews%2012%3A1-2&version=NIV" target="_blank" title="Hebrews 12:1">Hebrews 12:1</a> 
+
+    <script>
+        
+        const unitSel = document.getElementById('Unit');
+        const calibInput = document.getElementById('calib');
+        const track = document.getElementById('track');
+        const arc = document.getElementById('arc');
+        const needle = document.getElementById('needle');
+        const valEl = document.getElementById('val');
+        const unitLabelEl = document.getElementById('unitlabel');
+
+        // calibration: when set, `calibPixelsPerCm` overrides the manual `calib` input
+        let calibPixelsPerCm = null;
+        const autoCalibBtn = document.getElementById('autoCalibBtn');
+        let calibMeasuring = false;
+        let calibStartX = null;
+
+        //{x, y, t} of the previous mousemove event. t for timestamp
+        let last = null;
+
+        //rolling window of recent speed samples for smoothing
+        let history = []
+        //timer used to detect when the mouse has stopped moving inside the track
+        let idleTimer = null;
+
+        // Each unit gets its own realistic max so the needle uses the full sweep at normal mouse speeds, plus how many decimals to display.
+        const unitInfo = {
+            'cm/s': {label: 'cm/s', max: 500, dec: 0},
+            'm/s': {label: 'm/s', max: 5, dec: 2},
+            'km/h': {label: 'km/h', max: 18, dec: 1},
+            'km/s': {label: 'km/s', max: 0.005, dec: 4},
+            'mph': {label: 'mph', max: 11, dec: 2},
+        };
+
+        // Pixels-per-cm ratio, derived from the physical screen width you enter.
+        // This is the calibration step - CSS pixels aren't physical units, so we need *some* real-world reference to convert from
+        function pixelPerCm(){
+            const screenWidthCm = parseFloat(calibInput.value) || 34; // default to 34cm if the input is empty or invalid
+            if (calibPixelsPerCm) return calibPixelsPerCm;
+            return window.screen.width / screenWidthCm;
+            }
+
+            //Convert a canonical cm/s speed to the currently selected unit
+            function convertSpeed(cmPerSec, unit){
+                switch(unit){
+                    case 'cm/s': return cmPerSec;
+                    case 'm/s': return cmPerSec / 100;
+                    case 'km/h': return cmPerSec * 0.036;
+                    case 'km/s': return cmPerSec / 100000;
+                    case 'mph': return cmPerSec * 0.0223694;
+                }
+        }
+        
+        //Update the gauge's arc, needle, and number display based on a speed in cm/s
+        function updateGauge(speedCmSec){
+            const unit = unitSel.value;
+            const info = unitInfo[unit];
+            const converted = convertSpeed(speedCmSec, unit);
+            const clamped = Math.min(converted, info.max);
+            const frac = clamped / info.max;
+
+            // Arc: full length is 408 (matches the path's total length at this radius). Shifting stroke-dashoffset reveals more/less of the arc without redrawing the path itself.
+            const dash = 408 * (1 - frac);
+            arc.setAttribute('stroke-dashoffset', dash.toFixed(1));
+
+            //Needle: rotate from -90deg (left) to +90deg (right) as the speed goes from 0 to max
+            const angle = -90 + frac * 180;
+            const rad = angle * Math.PI / 180;
+            const nx = 150 + 105 * Math.sin(rad);
+            const ny = 160 - 105 * Math.cos(rad);
+            needle.setAttribute('x2', nx.toFixed(1));
+            needle.setAttribute('y2', ny.toFixed(1));
+
+            valEl.textContent = converted.toFixed(info.dec);
+            unitLabelEl.textContent = info.label;
+        }
+
+        track.addEventListener('mousemove', (e)=>{
+            const now = performance.now();
+            const rect = track.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+
+            if(last){
+                const dt = (now - last.t) / 1000; // seconds
+
+                // ignore events that are too close together in time, to avoid division by zero or huge spikes in speed
+                if (dt > 0){
+                const dxPx = x - last.x;
+                const dyPx = y - last.y;
+                const distPx = Math.sqrt(dxPx*dxPx + dyPx*dyPx); //dx^2 + dy^2 = distance in pixels
+                const distCm = distPx / pixelPerCm(); // convert to cm
+                const speedCmS = distCm/dt; // cm/s
+
+                // Rolling window smoothing: keep the last 120ms of samples and average them, so single noisy events don't spike the needle.
+                history.push({t: now, speed: speedCmS});
+                history = history.filter(h => now - h.t < 120); // keep only the last 120ms of samples
+                const avg = history.reduce((a,h) => a + h.speed, 0) / history.length; // average speed over the last 120ms
+
+                updateGauge(avg);
+
+                // reset the idle timer — if no mousemove occurs within 250ms we'll treat the mouse as stopped and reset the gauge
+                if (idleTimer) clearTimeout(idleTimer);
+                idleTimer = setTimeout(() => {
+                    last = null;
+                    history = [];
+                    updateGauge(0);
+                    idleTimer = null;
+                }, 250);
+                    }
+            }
+            last = { x, y, t: now };
+        });
+
+        // calibration UI: click the button, then click-and-drag inside the `#track` box
+        autoCalibBtn.addEventListener('click', ()=>{
+            alert('Auto-calibrate: click and drag inside the dashed box to measure a known physical length (for example 10 cm). After releasing you will be asked to enter the physical length in cm.');
+            calibMeasuring = true;
+            calibStartX = null;
+            track.textContent = 'Click and drag to measure a known physical length';
+        });
+
+        track.addEventListener('mousedown', (e) => {
+            if (!calibMeasuring) return;
+            const rect = track.getBoundingClientRect();
+            calibStartX = e.clientX - rect.left;
+            track.textContent = 'Release to finish measurement';
+        });
+
+        track.addEventListener('mouseup', (e) => {
+            if (!calibMeasuring || calibStartX === null) return;
+            const rect = track.getBoundingClientRect();
+            const endX = e.clientX - rect.left;
+            const px = Math.abs(endX - calibStartX);
+            calibMeasuring = false;
+            calibStartX = null;
+            track.textContent = 'Move the mouse in here';
+
+            const phys = parseFloat(prompt('Enter the physical length you measured (cm):', '10'));
+            if (!phys || phys <= 0) { alert('Calibration cancelled or invalid value.'); return; }
+
+            calibPixelsPerCm = px / phys;
+            // update the numeric `calib` field to the equivalent full-screen width in cm so the UI reflects calibration
+            const inferredScreenCm = window.screen.width / calibPixelsPerCm;
+            calibInput.value = inferredScreenCm.toFixed(1);
+            alert('Calibration saved. You can adjust the numeric value if needed.');
+        });
+
+        track.addEventListener('mouseleave', ()=>{
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+            last = null;
+            history = [];
+            updateGauge(0);
+        });
+
+         // reset gauge to 0 when unit changes
+        unitSel.addEventListener('change', ()=> updateGauge(0)
+);
+    </script>
+</body>
+    
